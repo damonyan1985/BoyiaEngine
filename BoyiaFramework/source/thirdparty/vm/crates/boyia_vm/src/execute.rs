@@ -865,7 +865,7 @@ unsafe fn handle_break(_inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleR
 
 unsafe fn handle_call_native(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
     let idx = (*inst).mOPLeft.int_value() as LInt;
-    let r = crate::core::native_call_by_index(vm as *mut LVoid, idx);
+    let r = crate::core::native_call_by_index(vm, idx);
     op_handle_result_from_i32(r)
 }
 

@@ -1108,9 +1108,9 @@ pub(crate) unsafe fn find_native_func(vm: *mut LVoid, key: LUintPtr) -> LInt {
     (*rt).find_native_func(key)
 }
 
-/// Call native function by index. Uses [get_runtime_from_vm] to get [Runtime] and calls [Runtime::call_native_function].
-pub unsafe fn native_call_by_index(vm: *mut LVoid, idx: LInt) -> LInt {
-    let rt = get_runtime_from_vm(vm);
+/// Call native function by index (crate-internal). Uses [get_runtime_from_vm] and [Runtime::call_native_function].
+pub(crate) unsafe fn native_call_by_index(vm: *mut BoyiaVM, idx: LInt) -> LInt {
+    let rt = get_runtime_from_vm(vm as *mut LVoid);
     if rt.is_null() {
         return OpHandleResult::kOpResultSuccess as i32;
     }

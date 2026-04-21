@@ -64,7 +64,6 @@ pub use core::{
     cache_vm_code,
     copy_object,
     native_call_impl,
-    native_call_by_index,
     get_runtime_from_vm,
     get_boyia_class_id,
     get_function_count,
