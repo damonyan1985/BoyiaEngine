@@ -167,6 +167,20 @@ class PrinterExt extends Printer {
         Util.log("testLocal result: " + test);
     }
 
+    prop fun testIsAbsolute() {
+        var absPath = "C:/work/demo.txt";
+        var relPath = "script/main.boyia";
+        var abs = File.isAbsolute(absPath);
+        var rel = File.isAbsolute(relPath);
+        Util.log("isAbsolute " + absPath + " -> " + abs);
+        Util.log("isAbsolute " + relPath + " -> " + rel);
+        if (abs == 1 && rel == 0) {
+            Util.log("testIsAbsolute ok");
+        } else {
+            Util.log("testIsAbsolute fail: abs=" + abs + " rel=" + rel);
+        }
+    }
+
     prop async zipFile() {
         var result = (await this.zipAsync("E:\work\project\BoyiaEngine\BoyiaTools\boyia-ide\boyia\script\test", "E:\work\project\BoyiaEngine\BoyiaTools\boyia-ide\boyia\script\test.zip", "123456"));
         if (result.get("status") == "ok") {
@@ -197,8 +211,8 @@ class PrinterExt extends Printer {
         });
     }
 
-    prop async createDirsDemo() {
-        var result = (await this.createDirsAsync("script/assets/nested_create_dirs_demo/sub"));
+    prop async createDirsDemo(path) {
+        var result = (await this.createDirsAsync(path));
         if (result.get("status") == "ok") {
             Util.log("createDirsAsync ok");
         } else {
@@ -214,6 +228,8 @@ class PrinterExt extends Printer {
     }
 
     prop async fileCreateDelete() {
+        (await this.createDirsDemo("script/assets/file_delete_test"));
+
         var path = "script/assets/file_delete_test/demofile";
         var result = (await this.createFileAsync(path));
         if (result.get("status") == "ok") {
@@ -283,6 +299,20 @@ class PrinterExt extends Printer {
         });
     }
 
+    prop async jsonAsyncParse(jsonText) {
+        Util.newMicrotask(fun(resolve) {
+            Util.log("run jsonAsyncParse");
+            JsonBuiltin.async_parse(jsonText, resolve);
+        });
+    }
+
+    prop async jsonAsyncToString(value) {
+        Util.newMicrotask(fun(resolve) {
+            Util.log("run jsonAsyncToString");
+            JsonBuiltin.async_to_string(value, resolve);
+        });
+    }
+
     prop async readFilePromise() {
         Util.log("run readFilePromise");
         Util.newMicrotask(fun(resolve) {
@@ -306,6 +336,33 @@ class PrinterExt extends Printer {
 
         var str = Json.toString(body);
         Util.log("Json String is " + str);
+
+        Util.log("jsonRead test JsonBuiltin.async_parse(text)");
+        var asyncParseText = (await this.jsonAsyncParse(text));
+        if (asyncParseText.get("status") == "ok") {
+            var parsed = asyncParseText.get("data");
+            Util.log("async_parse text nickname: " + parsed.nickname.get(0));
+            Util.log("async_parse text height: " + parsed.height);
+            Util.log("jsonAsyncParse(text) ok");
+        } else {
+            Util.log("jsonAsyncParse(text): " + asyncParseText.get("message"));
+        }
+
+        Util.log("jsonRead test JsonBuiltin.async_to_string(body)");
+        var asyncToString = (await this.jsonAsyncToString(body));
+        if (asyncToString.get("status") == "ok") {
+            var asyncStr = asyncToString.get("data");
+            Util.log("JsonBuiltin.async_to_string: " + asyncStr);
+            if (asyncStr == str) {
+                Util.log("jsonAsyncToString ok (matches sync Json.toString)");
+            } else {
+                Util.log("jsonAsyncToString fail: mismatch with sync str");
+            }
+        } else {
+            Util.log("jsonAsyncToString: " + asyncToString.get("message"));
+        }
+
+        this.testIsAbsolute();
     }
 }
 
@@ -320,7 +377,7 @@ pe.loadAsync("https://httpbin.org/get");
 //pe.testLocal();
 pe.writeFile("hello from File.write");
 pe.zipFile();
-pe.createDirsDemo();
+pe.createDirsDemo("script/assets/nested_create_dirs_demo/sub");
 pe.fileCreateDelete();
 //pe.fileExistsDemo();
 pe.jsonRead();

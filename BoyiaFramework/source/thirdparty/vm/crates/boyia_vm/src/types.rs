@@ -11,6 +11,9 @@ pub use boyia_types::{
     LVoid,
 };
 
+/// Instruction index / chain offset in [VMCode] (same representation as [LIntPtr]).
+pub type OpOffset = LIntPtr;
+
 // ---------------------------------------------------------------------------
 // Numeric constants (BoyiaCore.cpp #define)
 // ---------------------------------------------------------------------------
@@ -21,6 +24,7 @@ pub const NUM_LOCAL_VARS: usize = 512;
 pub const NUM_RESULT: usize = 128;
 pub const FUNC_CALLS: usize = 32;
 pub const LOOP_NEST: usize = 32;
+/// Default initial capacity for [VMCode] (not a hard limit; the vector grows as needed).
 pub const CODE_CAPACITY: usize = 1024 * 32;
 pub const CONST_CAPACITY: usize = 1024;
 pub const ENTRY_CAPACITY: usize = 1024;
@@ -37,8 +41,8 @@ pub const MAX_INLINE_CACHE: usize = 5;
 pub trait Runtime {
     /// Find native function index by name key; -1 if not found.
     fn find_native_func(&self, key: LUintPtr) -> LInt;
-    /// Call native function by index; returns op result (e.g. kOpResultSuccess).
-    fn call_native_function(&self, idx: LInt) -> LInt;
+    /// Call native function by index; `vm` is the active VM instance.
+    fn call_native_function(&mut self, vm: &mut BoyiaVM, idx: LInt) -> LInt;
     /// Get or assign id for a string key (e.g. compile token name).
     fn gen_identifier(&mut self, key: &str) -> LUintPtr;
     /// Get or assign id for a string from [BoyiaStr] (e.g. Map key, builtins).
@@ -59,17 +63,15 @@ pub trait Runtime {
     fn memory_pool(&self) -> *mut LVoid;
 
     /// Create a new pool for compaction (CreateRuntimeToMemory). Returns to_pool.
-    fn create_runtime_to_memory(&self, _vm: *mut LVoid) -> *mut LVoid;
+    fn create_runtime_to_memory(&self, vm: &mut BoyiaVM) -> *mut LVoid;
 
     /// Switch runtime to use to_pool after compaction (UpdateRuntimeMemory / changeMemoryPool).
-    fn update_runtime_memory(&mut self, _to_pool: *mut LVoid, _vm: *mut LVoid);
+    fn update_runtime_memory(&mut self, to_pool: *mut LVoid, vm: &mut BoyiaVM);
 
-    /// Register a heap object with the GC (GCAppendRef). GC and VM are obtained from [Runtime::gc_ptr] / [Runtime::vm_ptr]. Implemented by [BoyiaRuntime]; no-op for other runtimes.
+    /// Register a heap object with the GC (GCAppendRef). Implemented by [BoyiaRuntime]; no-op for other runtimes.
     fn gc_append_ref(&self, _address: *mut LVoid, _type_: ValueType);
 
-    /// GC state pointer (for [boyia_gc::gc_append_ref]).
-    fn gc_ptr(&self) -> *mut LVoid;
-    /// VM pointer (for GC / runtime).
+    /// VM pointer (for GC / runtime boundaries).
     fn vm_ptr(&self) -> *mut LVoid;
 
     /// Store a copy of the given [BoyiaValue] in the runtime's persistent object list and return a pointer to the list node ([Global]).
@@ -373,13 +375,11 @@ pub enum OpInstType {
 
 // Use enums directly: ValueType::BY_VAR, CmdType::kCmdAdd, etc.
 
-pub const kInvalidInstruction: LIntPtr = -1;
+pub const kInvalidInstruction: OpOffset = -1;
 
 /// Handler return type: use OpHandleResult for dispatch.
-pub(crate) type OPHandler = unsafe fn(*mut Instruction, *mut BoyiaVM) -> OpHandleResult;
 
 // BoyiaValue types matching BoyiaValue.h
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BoyiaStr {
     pub mPtr: *mut LInt8,
@@ -387,7 +387,6 @@ pub struct BoyiaStr {
 }
 
 /// Token: name (slice into source), type, value. Matches BoyiaCore.cpp BoyiaToken.
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct BoyiaToken {
     pub mTokenName: BoyiaStr,
@@ -481,25 +480,23 @@ impl Default for FunctionScope {
 }
 
 /// Compile state: matches BoyiaCore.cpp CompileState (plus Rust-only [FunctionScope] stack for nested functions / [OpType::OP_LOCAL]).
-pub(crate) struct CompileState {
+pub(crate) struct CompileState<'a> {
     pub mProg: *mut LInt8,
     pub mLineNum: LInt,
     pub mColumnNum: LInt,
     pub mToken: BoyiaToken,
-    pub mVm: *mut BoyiaVM,
+    pub mVm: &'a mut BoyiaVM,
     pub mCmds: CommandTable,
     /// Innermost = currently compiling function (same role as former `m_scope_stack`).
     pub mFunctionScopes: Vec<FunctionScope>,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BoyiaClass {
     pub mPtr: LIntPtr,
     pub mSuper: LIntPtr,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub union RealValue {
     pub mIntVal: LIntPtr,
@@ -508,7 +505,6 @@ pub union RealValue {
     pub mStrVal: BoyiaStr,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BoyiaValue {
     pub mNameKey: LUintPtr,
@@ -516,7 +512,6 @@ pub struct BoyiaValue {
     pub mValue: RealValue,
 }
 
-#[repr(C)]
 pub struct BoyiaFunction {
     pub mFuncBody: LIntPtr,
     pub mParams: *mut BoyiaValue,
@@ -526,7 +521,6 @@ pub struct BoyiaFunction {
 }
 
 /// Filled by [crate::core::get_callee_and_captures_from_locals]: callee and closure capture region in `mParams`.
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CalleeCapturesInfo {
     pub callee: *mut BoyiaFunction,
@@ -539,28 +533,24 @@ pub struct CalleeCapturesInfo {
 pub const CACHE_PROP: LInt = 1;
 pub const CACHE_METHOD: LInt = 2;
 
-#[repr(C)]
 pub(crate) struct InlineCacheItem {
     pub mClass: *mut BoyiaValue,
     pub mIndex: LIntPtr,
     pub mType: LInt,
 }
 
-#[repr(C)]
 pub(crate) struct InlineCache {
     pub mItems: [InlineCacheItem; MAX_INLINE_CACHE],
     pub mSize: LInt,
 }
 
 /// C++ `OpCommand::mValue` (union of `mInt` / `mReal`).
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) union OpCommandValue {
     pub mInt: LIntPtr,
     pub mReal: LReal64,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct OpCommand {
     pub mType: OpType,
@@ -656,24 +646,33 @@ impl OpCommand {
     }
 }
 
-#[repr(C)]
 pub(crate) struct Instruction {
     pub mOPCode: CmdType,
     pub mOPLeft: OpCommand,
     pub mOPRight: OpCommand,
     pub mCache: *mut InlineCache,
-    pub mNext: LIntPtr,
+    pub mNext: OpOffset,
 }
 
-#[repr(C)]
 pub(crate) struct CommandTable {
-    pub mBegin: *mut Instruction,
-    pub mEnd: *mut Instruction,
+    /// Index of first instruction in [VMCode]; [kInvalidInstruction] when empty.
+    pub mBegin: OpOffset,
+    /// Index of last instruction in the chain; [kInvalidInstruction] when empty.
+    pub mEnd: OpOffset,
 }
 
-#[repr(C)]
+impl CommandTable {
+    pub fn new() -> Self {
+        Self {
+            mBegin: kInvalidInstruction,
+            mEnd: kInvalidInstruction,
+        }
+    }
+}
+
 pub(crate) struct StackFrame {
-    pub mPC: *mut Instruction,
+    /// Index into [VMCode]; [kInvalidInstruction] when idle.
+    pub mPC: OpOffset,
     pub mLValSize: LInt,
     pub mLoopSize: LInt,
     pub mResultNum: LInt,
@@ -681,31 +680,219 @@ pub(crate) struct StackFrame {
     pub mClass: BoyiaValue,
 }
 
-#[repr(C)]
 pub(crate) struct VMCpu {
     pub mReg0: BoyiaValue,
     pub mReg1: BoyiaValue,
 }
 
-#[repr(C)]
 pub(crate) struct VMCode {
-    pub mCode: *mut Instruction,
-    pub mSize: LInt,
+    mCode: Vec<Instruction>,
 }
 
-#[repr(C)]
+impl VMCode {
+    pub fn new() -> Self {
+        Self {
+            mCode: Vec::with_capacity(CODE_CAPACITY),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.mCode.len()
+    }
+
+    #[inline]
+    pub fn size(&self) -> LInt {
+        self.mCode.len() as LInt
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.mCode.is_empty()
+    }
+
+    /// Mutable reference to instruction at `index`.
+    #[inline]
+    pub fn instruction_mut(&mut self, index: usize) -> Option<&mut Instruction> {
+        self.mCode.get_mut(index)
+    }
+
+    /// Shared reference to instruction at `index`.
+    #[inline]
+    pub fn instruction_at(&self, index: usize) -> Option<&Instruction> {
+        self.mCode.get(index)
+    }
+
+    /// Mutable reference by compile/execute index ([OpOffset] into [VMCode]).
+    #[inline]
+    pub fn instruction_at_offset_mut(&mut self, offset: OpOffset) -> Option<&mut Instruction> {
+        if offset < 0 {
+            return None;
+        }
+        self.instruction_mut(offset as usize)
+    }
+
+    /// Shared reference by compile/execute index ([OpOffset]).
+    #[inline]
+    pub fn instruction_at_offset(&self, offset: OpOffset) -> Option<&Instruction> {
+        if offset < 0 {
+            return None;
+        }
+        self.instruction_at(offset as usize)
+    }
+
+    fn placeholder_instruction() -> Instruction {
+        Instruction {
+            mOPCode: CmdType::kCmdNone,
+            mOPLeft: OpCommand::none(),
+            mOPRight: OpCommand::none(),
+            mCache: std::ptr::null_mut(),
+            mNext: kInvalidInstruction,
+        }
+    }
+
+    /// Append one placeholder instruction; returns its index.
+    pub fn push_instruction(&mut self) -> Option<usize> {
+        let index = self.mCode.len();
+        self.mCode.push(Self::placeholder_instruction());
+        Some(index)
+    }
+
+    /// Replace all instructions from a raw buffer (used by `load_instructions`).
+    pub unsafe fn load_from_buffer(&mut self, buffer: *const Instruction, count: usize) -> bool {
+        if buffer.is_null() {
+            return false;
+        }
+        self.mCode.clear();
+        if self.mCode.capacity() < count {
+            self.mCode.reserve(count - self.mCode.capacity());
+        }
+        std::ptr::copy_nonoverlapping(buffer, self.mCode.as_mut_ptr(), count);
+        self.mCode.set_len(count);
+        true
+    }
+}
+
 pub(crate) struct VMStrTable {
-    pub mTable: [BoyiaStr; CONST_CAPACITY],
-    pub mSize: LInt,
+    mTable: Vec<BoyiaStr>,
 }
 
-#[repr(C)]
+impl VMStrTable {
+    pub fn new() -> Self {
+        Self {
+            mTable: Vec::with_capacity(CONST_CAPACITY),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.mTable.len()
+    }
+
+    #[inline]
+    pub fn size(&self) -> LInt {
+        self.mTable.len() as LInt
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.mTable.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&BoyiaStr> {
+        self.mTable.get(index)
+    }
+
+    /// Mutable pointer to string entry at `index`; null if out of range.
+    #[inline]
+    pub fn str_ptr(&mut self, index: usize) -> *mut BoyiaStr {
+        self.mTable
+            .get_mut(index)
+            .map(|s| s as *mut BoyiaStr)
+            .unwrap_or(std::ptr::null_mut())
+    }
+
+    /// Append one string; returns index or None when full.
+    pub fn push_str(&mut self, s: BoyiaStr) -> Option<usize> {
+        if self.mTable.len() >= CONST_CAPACITY {
+            return None;
+        }
+        let index = self.mTable.len();
+        self.mTable.push(s);
+        Some(index)
+    }
+
+    /// Replace all entries from a raw buffer (used by `load_string_table`).
+    pub unsafe fn load_from_buffer(&mut self, buffer: *const BoyiaStr, count: usize) -> bool {
+        if buffer.is_null() || count > CONST_CAPACITY {
+            return false;
+        }
+        self.mTable.clear();
+        if self.mTable.capacity() < count {
+            self.mTable.reserve(count - self.mTable.capacity());
+        }
+        std::ptr::copy_nonoverlapping(buffer, self.mTable.as_mut_ptr(), count);
+        self.mTable.set_len(count);
+        true
+    }
+}
+
 pub(crate) struct VMEntryTable {
-    pub mTable: [LInt; ENTRY_CAPACITY],
-    pub mSize: LInt,
+    mTable: Vec<LInt>,
 }
 
-#[repr(C)]
+impl VMEntryTable {
+    pub fn new() -> Self {
+        Self {
+            mTable: Vec::with_capacity(ENTRY_CAPACITY),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.mTable.len()
+    }
+
+    #[inline]
+    pub fn size(&self) -> LInt {
+        self.mTable.len() as LInt
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.mTable.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<LInt> {
+        self.mTable.get(index).copied()
+    }
+
+    /// Append one entry offset; returns false when full.
+    pub fn push_entry(&mut self, offset: LInt) -> bool {
+        if self.mTable.len() >= ENTRY_CAPACITY {
+            return false;
+        }
+        self.mTable.push(offset);
+        true
+    }
+
+    /// Replace all entries from a raw buffer (used by `load_entry_table`).
+    pub unsafe fn load_from_buffer(&mut self, buffer: *const LInt, count: usize) -> bool {
+        if buffer.is_null() || count > ENTRY_CAPACITY {
+            return false;
+        }
+        self.mTable.clear();
+        if self.mTable.capacity() < count {
+            self.mTable.reserve(count - self.mTable.capacity());
+        }
+        std::ptr::copy_nonoverlapping(buffer, self.mTable.as_mut_ptr(), count);
+        self.mTable.set_len(count);
+        true
+    }
+}
+
 pub(crate) struct MicroTask {
     pub mResult: BoyiaValue,
     pub mObjRef: BoyiaValue,
@@ -714,26 +901,22 @@ pub(crate) struct MicroTask {
     pub mAllocLink: MicroTaskLink,
 }
 
-#[repr(C)]
 pub(crate) struct MicroTaskLink {
     pub mLinkNext: *mut MicroTask,
     pub mLinkPrev: *mut MicroTask,
 }
 
-#[repr(C)]
 pub(crate) struct MicroTaskQueue {
     pub mUsedTasks: MicroTaskList,
     pub mAllocTasks: MicroTaskList,
     pub mTaskCache: *mut LVoid, // MemoryCache pointer
 }
 
-#[repr(C)]
 pub(crate) struct MicroTaskList {
     pub mHead: *mut MicroTask,
     pub mEnd: *mut MicroTask,
 }
 
-#[repr(C)]
 pub(crate) struct ExecState {
     pub mStackFrame: StackFrame,
     pub mFrameIndex: LInt,
@@ -749,33 +932,40 @@ pub(crate) struct ExecState {
     pub mWait: LBool,
 }
 
-// Main VM structure. mCreator is *mut dyn Runtime (fat pointer). Not exposed in public API.
-#[repr(C)]
-pub(crate) struct BoyiaVM {
-    pub mFunTable: *mut BoyiaFunction,
-    pub mGlobals: *mut BoyiaValue,
-    pub mGValSize: LInt,
-    pub mOpStack: *mut BoyiaValue,
-    pub mLoopStack: *mut LIntPtr,
-    pub mLocals: *mut BoyiaValue,
-    pub mExecStack: *mut StackFrame,
-    pub mCpu: *mut VMCpu,
-    pub mESLink: *mut ExecState,
-    pub mEState: *mut ExecState,
-    pub mEStateCache: *mut LVoid,
-    pub mVMCode: *mut VMCode,
-    pub mStrTable: *mut VMStrTable,
-    pub mEntry: *mut VMEntryTable,
-    pub mHandlers: *mut OPHandler,
-    pub mTaskQueue: *mut MicroTaskQueue,
-    pub mFunSize: LInt,
-    pub mCreator: *mut dyn Runtime,
+// Main VM structure. mCreator is *mut dyn Runtime (fat pointer).
+pub struct BoyiaVM {
+    pub(crate) mFunTable: *mut BoyiaFunction,
+    pub(crate) mGlobals: *mut BoyiaValue,
+    pub(crate) mGValSize: LInt,
+    pub(crate) mOpStack: *mut BoyiaValue,
+    pub(crate) mLoopStack: *mut LIntPtr,
+    pub(crate) mLocals: *mut BoyiaValue,
+    pub(crate) mExecStack: *mut StackFrame,
+    pub(crate) mCpu: VMCpu,
+    pub(crate) mESLink: *mut ExecState,
+    pub(crate) mEState: *mut ExecState,
+    pub(crate) mEStateCache: *mut LVoid,
+    pub(crate) mVMCode: VMCode,
+    pub(crate) mStrTable: VMStrTable,
+    pub(crate) mEntry: VMEntryTable,
+    pub(crate) mTaskQueue: *mut MicroTaskQueue,
+    pub(crate) mFunSize: LInt,
+    pub(crate) mCreator: *mut dyn Runtime,
+}
+
+/// Recover VM reference from legacy void pointer. Returns `None` if null.
+#[inline]
+pub unsafe fn vm_from_void(vm: *mut LVoid) -> Option<&'static mut BoyiaVM> {
+    if vm.is_null() {
+        None
+    } else {
+        Some(&mut *(vm as *mut BoyiaVM))
+    }
 }
 
 // Native function pointer type (return OpHandleResult for VM dispatch).
-pub type NativePtr = unsafe fn(*mut LVoid) -> OpHandleResult;
+pub type NativePtr = unsafe fn(&mut BoyiaVM) -> OpHandleResult;
 
-#[repr(C)]
 pub struct NativeFunction {
     pub mNameKey: LUintPtr,
     pub mAddr: NativePtr,

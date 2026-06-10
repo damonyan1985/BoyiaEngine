@@ -38,12 +38,12 @@ pub enum OpSide {
 /// Find the value of a variable. Strictly matches GetVal in BoyiaCore.cpp.
 /// Order: (1) obj scope (this/super per BuiltinId), (2) local variables, (3) global vars, (4) FindObjProp on mClass.
 #[inline]
-unsafe fn get_val(key: LUintPtr, vm: *mut BoyiaVM) -> *mut BoyiaValue {
+unsafe fn get_val(key: LUintPtr, vm: &mut BoyiaVM) -> *mut BoyiaValue {
     println!("[get_val] key={}", key);
-    if vm.is_null() || (*vm).mEState.is_null() {
+    if vm.mEState.is_null() {
         return ptr::null_mut();
     }
-    let e = (*vm).mEState;
+    let e = vm.mEState;
 
     /* First, see if has obj scope (BuiltinId: kBoyiaThis=1, kBoyiaSuper=2) */
     if key == BuiltinId::kBoyiaThis.as_key() {
@@ -77,15 +77,15 @@ unsafe fn get_val(key: LUintPtr, vm: *mut BoyiaVM) -> *mut BoyiaValue {
     find_obj_prop(
         &(*e).mStackFrame.mClass as *const BoyiaValue,
         key,
-        ptr::null_mut(),
+        None,
         vm,
     )
 }
 
 /// `mLocals[start + frame_offset]` for current frame; `start` is previous frame's mLValSize. Offset 0 is callee function slot (not used for OP_LOCAL loads). Params start at offset 1.
 #[inline]
-unsafe fn get_local_ptr_by_frame_offset(vm: *mut BoyiaVM, frame_offset: LIntPtr) -> *mut BoyiaValue {
-    let e = (*vm).mEState;
+unsafe fn get_local_ptr_by_frame_offset(vm: &mut BoyiaVM, frame_offset: LIntPtr) -> *mut BoyiaValue {
+    let e = vm.mEState;
     if e.is_null() || (*e).mFrameIndex <= 0 {
         return ptr::null_mut();
     }
@@ -103,11 +103,8 @@ unsafe fn get_local_ptr_by_frame_offset(vm: *mut BoyiaVM, frame_offset: LIntPtr)
 }
 
 #[inline]
-unsafe fn get_capture_ptr(vm: *mut BoyiaVM, capture_idx: LIntPtr) -> *mut BoyiaValue {
-    if vm.is_null() {
-        return ptr::null_mut();
-    }
-    let val = get_local_value(0, vm as *mut LVoid) as *mut BoyiaValue;
+unsafe fn get_capture_ptr(vm: &mut BoyiaVM, capture_idx: LIntPtr) -> *mut BoyiaValue {
+    let val = get_local_value(0, vm) as *mut BoyiaValue;
     if val.is_null() {
         return ptr::null_mut();
     }
@@ -124,11 +121,11 @@ unsafe fn get_capture_ptr(vm: *mut BoyiaVM, capture_idx: LIntPtr) -> *mut BoyiaV
     (*fun).mParams.add(base + capture_idx as usize)
 }
 
-unsafe fn find_local_by_name_key_in_current_frame(vm: *mut BoyiaVM, key: LUintPtr) -> *mut BoyiaValue {
-    if vm.is_null() || (*vm).mEState.is_null() {
+unsafe fn find_local_by_name_key_in_current_frame(vm: &mut BoyiaVM, key: LUintPtr) -> *mut BoyiaValue {
+    if vm.mEState.is_null() {
         return ptr::null_mut();
     }
-    let e = (*vm).mEState;
+    let e = vm.mEState;
     if (*e).mFrameIndex <= 0 {
         return ptr::null_mut();
     }
@@ -151,17 +148,14 @@ unsafe fn find_local_by_name_key_in_current_frame(vm: *mut BoyiaVM, key: LUintPt
 
 /// Get pointer to BoyiaValue for REG0, REG1, VAR, or LOCAL operand. Returns null for constant operands.
 #[inline]
-unsafe fn get_op_value(inst: *const Instruction, side: OpSide, vm: *mut BoyiaVM) -> *mut BoyiaValue {
-    if inst.is_null() || vm.is_null() || (*vm).mCpu.is_null() {
-        return ptr::null_mut();
-    }
+unsafe fn get_op_value(inst: &Instruction, side: OpSide, vm: &mut BoyiaVM) -> *mut BoyiaValue {
     let op = match side {
-        OpSide::OpLeft => &(*inst).mOPLeft,
-        OpSide::OpRight => &(*inst).mOPRight,
+        OpSide::OpLeft => &inst.mOPLeft,
+        OpSide::OpRight => &inst.mOPRight,
     };
     match op.mType {
-        OpType::OP_REG0 => &mut (*(*vm).mCpu).mReg0 as *mut BoyiaValue,
-        OpType::OP_REG1 => &mut (*(*vm).mCpu).mReg1 as *mut BoyiaValue,
+        OpType::OP_REG0 => &mut vm.mCpu.mReg0 as *mut BoyiaValue,
+        OpType::OP_REG1 => &mut vm.mCpu.mReg1 as *mut BoyiaValue,
         // OpType::OP_VAR => get_val(op.mValue as LUintPtr, vm),
         // OpType::OP_LOCAL => get_local_ptr_by_frame_offset(vm, op.mValue),
         OpType::OP_CAPTURE => get_capture_ptr(vm, op.int_value()),
@@ -169,17 +163,35 @@ unsafe fn get_op_value(inst: *const Instruction, side: OpSide, vm: *mut BoyiaVM)
     }
 }
 
-/// Next instruction by mNext offset; null if kInvalidInstruction. Used by core::consume_micro_task.
+/// Next instruction index via `mNext`; [kInvalidInstruction] at chain end.
 #[inline]
-pub(crate) unsafe fn next_instruction(inst: *const Instruction, vm: *mut BoyiaVM) -> *mut Instruction {
-    if inst.is_null() || vm.is_null() || (*vm).mVMCode.is_null() || (*(*vm).mVMCode).mCode.is_null() {
-        return ptr::null_mut();
+pub(crate) fn next_pc(pc: OpOffset, vm: &BoyiaVM) -> OpOffset {
+    if pc < 0 {
+        return kInvalidInstruction;
     }
-    if (*inst).mNext == kInvalidInstruction {
-        return ptr::null_mut();
+    match vm.mVMCode.instruction_at_offset(pc) {
+        Some(inst) if inst.mNext != kInvalidInstruction => inst.mNext,
+        _ => kInvalidInstruction,
     }
-    let code = (*(*vm).mVMCode).mCode;
-    code.offset((*inst).mNext as isize)
+}
+
+/// Dispatch the instruction at `pc`.
+///
+/// `inst` and `vm` must be passed together to handlers; reborrowing `vm.mVMCode` and `vm`
+/// as two mutable references is rejected by the borrow checker, so we use a raw reborrow here.
+#[inline]
+unsafe fn dispatch_instruction_at(pc: OpOffset, vm: &mut BoyiaVM) -> OpHandleResult {
+    let Some(inst) = vm.mVMCode.instruction_at_offset_mut(pc) else {
+        return OpHandleResult::kOpResultEnd;
+    };
+    // SAFETY: `inst` points at `vm.mVMCode[pc]`; handlers read/mutate that slot and use other
+    // `vm` fields without reallocating `mVMCode` during dispatch.
+    dispatch_instruction(unsafe { &mut *ptr::from_mut(inst) }, vm)
+}
+
+#[inline]
+pub(crate) fn pc_is_valid(pc: OpOffset) -> bool {
+    pc >= 0
 }
 
 /// Reset scene of global execute state. Strict 1:1 match of ResetScene in BoyiaCore.cpp.
@@ -191,7 +203,7 @@ pub(crate) unsafe fn reset_scene(state: *mut ExecState) {
     (*state).mStackFrame.mLoopSize = 0;
     (*state).mStackFrame.mResultNum = 0;
     (*state).mStackFrame.mContext = ptr::null_mut();
-    (*state).mStackFrame.mPC = ptr::null_mut();
+    (*state).mStackFrame.mPC = kInvalidInstruction;
     (*state).mLast = ptr::null_mut();
     (*state).mTopTask = ptr::null_mut();
 
@@ -206,12 +218,12 @@ pub(crate) unsafe fn reset_scene(state: *mut ExecState) {
 }
 
 /// ExecPopFunction: strictly matches BoyiaCore.cpp. if mPC then return; if mFrameIndex<=0 && mLast && !mLast->mWait then SwitchExecState(mLast), maybe DestroyExecState; if mFrameIndex>0 then HandlePopScene(kBoyiaNull, vm), then if mPC then mPC=NextInstruction, ExecPopFunction else if mLast&&!mLast->mWait then ExecPopFunction.
-unsafe fn exec_pop_function(vm: *mut BoyiaVM) {
-    if vm.is_null() || (*vm).mEState.is_null() {
+unsafe fn exec_pop_function(vm: &mut BoyiaVM) {
+    if vm.mEState.is_null() {
         return;
     }
-    let e_state = (*vm).mEState;
-    if !(*e_state).mStackFrame.mPC.is_null() {
+    let e_state = vm.mEState;
+    if pc_is_valid((*e_state).mStackFrame.mPC) {
         return;
     }
 
@@ -231,18 +243,18 @@ unsafe fn exec_pop_function(vm: *mut BoyiaVM) {
     }
 
     // SwitchExecState后mFrameIndex可能不为0
-    let e_state = (*vm).mEState;
+    let e_state = vm.mEState;
     if e_state.is_null() || (*e_state).mFrameIndex <= 0 {
         return;
     }
-    let _ = handle_pop_scene(ptr::null(), vm);
-    let e_state = (*vm).mEState;
+    let _ = handle_pop_scene(None, vm);
+    let e_state = vm.mEState;
     if e_state.is_null() {
         return;
     }
-    if !(*e_state).mStackFrame.mPC.is_null() {
+    if pc_is_valid((*e_state).mStackFrame.mPC) {
         let pc = (*e_state).mStackFrame.mPC;
-        (*e_state).mStackFrame.mPC = next_instruction(pc, vm);
+        (*e_state).mStackFrame.mPC = next_pc(pc, vm);
         exec_pop_function(vm);
     } else if !(*e_state).mLast.is_null() && (*(*e_state).mLast).mWait == LFalse {
         exec_pop_function(vm);
@@ -250,11 +262,11 @@ unsafe fn exec_pop_function(vm: *mut BoyiaVM) {
 }
 
 /// Single handler dispatch: returns OpHandleResult.
-unsafe fn dispatch_instruction(inst: *mut Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
-    if inst.is_null() || vm.is_null() {
+unsafe fn dispatch_instruction(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
+    if vm.mEState.is_null() {
         return OpHandleResult::kOpResultEnd;
     }
-    let opcode = (*inst).mOPCode;
+    let opcode = inst.mOPCode;
     //eprintln!("[dispatch_instruction] mOPCode={:?}", opcode);
     match opcode {
         CmdType::kCmdNone => OpHandleResult::kOpResultEnd,
@@ -268,13 +280,13 @@ unsafe fn dispatch_instruction(inst: *mut Instruction, vm: *mut BoyiaVM) -> OpHa
         CmdType::kCmdMul => handle_mul(inst, vm),
         CmdType::kCmdDiv => handle_div(inst, vm),
         CmdType::kCmdMod => handle_mod(inst, vm),
-        CmdType::kCmdPushScene => handle_push_scene(inst, vm),
-        CmdType::kCmdPopScene => handle_pop_scene(inst, vm),
+        CmdType::kCmdPushScene => handle_push_scene(Some(inst), vm),
+        CmdType::kCmdPopScene => handle_pop_scene(Some(inst), vm),
         CmdType::kCmdPushArg => handle_push_arg(inst, vm),
         CmdType::kCmdPushObj => handle_push_obj(inst, vm),
         CmdType::kCmdAssign => handle_assignment(inst, vm),
         CmdType::kCmdJmpTrue => handle_jump_to_if_true(inst, vm),
-        CmdType::kCmdOnceJmpTrue => handle_once_jmp_true(inst as *mut Instruction, vm),
+        CmdType::kCmdOnceJmpTrue => handle_once_jmp_true(inst, vm),
         CmdType::kCmdIfEnd => handle_if_end(inst, vm),
         CmdType::kCmdJmpTo => handle_jump_to(inst, vm),
         CmdType::kCmdLoop => handle_loop_begin(inst, vm),
@@ -318,8 +330,8 @@ unsafe fn dispatch_instruction(inst: *mut Instruction, vm: *mut BoyiaVM) -> OpHa
 
 // ---------- Handlers (match BoyiaCore.cpp) ----------
 
-unsafe fn handle_decl_global(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
-    if vm.is_null() || (*vm).mGlobals.is_null() {
+unsafe fn handle_decl_global(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
+    if vm.mGlobals.is_null() {
         return OpHandleResult::kOpResultEnd;
     }
     let type_val = (*inst).mOPLeft.int_value() as u8;
@@ -333,20 +345,20 @@ unsafe fn handle_decl_global(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHa
 }
 
 /// HandleDeclLocal: strictly matches BoyiaCore.cpp. BoyiaValue local; local.mValueType = inst->mOPLeft.mValue; local.mNameKey = (LUintPtr)inst->mOPRight.mValue; LocalPush(&local, vm).
-unsafe fn handle_decl_local(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_decl_local(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let mut local = BoyiaValue {
         mNameKey: 0,
         mValueType: std::mem::transmute((*inst).mOPLeft.int_value() as u8),
         mValue: RealValue { mIntVal: 0 },
     };
     local.mNameKey = (*inst).mOPRight.int_value() as LUintPtr;
-    local_push(&mut local, vm as *mut LVoid);
+    local_push(&mut local, &mut *vm);
     OpHandleResult::kOpResultSuccess
 }
 
 /// Pop N persistent local slots (block exit); matches BoyiaCore.cpp HandlePopLocals / kCmdPopLocals.
-unsafe fn handle_pop_locals(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
-    if vm.is_null() || (*vm).mEState.is_null() {
+unsafe fn handle_pop_locals(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
+    if vm.mEState.is_null() {
         return OpHandleResult::kOpResultEnd;
     }
     let e = (*vm).mEState;
@@ -367,11 +379,11 @@ unsafe fn handle_pop_locals(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHan
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_push(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_push(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let value = if (*inst).mOPLeft.mType == OpType::OP_REG0 {
-        &(*(*vm).mCpu).mReg0 as *const BoyiaValue as *mut BoyiaValue
+        &(*vm).mCpu.mReg0 as *const BoyiaValue as *mut BoyiaValue
     } else {
-        &(*(*vm).mCpu).mReg1 as *const BoyiaValue as *mut BoyiaValue
+        &(*vm).mCpu.mReg1 as *const BoyiaValue as *mut BoyiaValue
     };
     let e_state = (*vm).mEState;
     if e_state.is_null() {
@@ -386,7 +398,7 @@ unsafe fn handle_push(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleRes
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_pop(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_pop(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let e_state = (*vm).mEState;
     if e_state.is_null() || (*e_state).mStackFrame.mResultNum <= 0 {
         return OpHandleResult::kOpResultEnd;
@@ -399,15 +411,15 @@ unsafe fn handle_pop(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResu
     let result_num = (*e_state).mStackFrame.mResultNum as usize;
     let src = (*e_state).mOpStack.as_ptr().add(result_num);
     let dest = if (*inst).mOPLeft.mType == OpType::OP_REG0 {
-        &mut (*(*vm).mCpu).mReg0
+        &mut (*vm).mCpu.mReg0
     } else {
-        &mut (*(*vm).mCpu).mReg1
+        &mut (*vm).mCpu.mReg1
     };
     value_copy(dest, src);
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_add(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_add(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let left = get_op_value(inst, OpSide::OpLeft, vm);
     let right = get_op_value(inst, OpSide::OpRight, vm);
     if left.is_null() || right.is_null() {
@@ -435,7 +447,7 @@ unsafe fn handle_add(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResu
     OpHandleResult::kOpResultEnd
 }
 
-unsafe fn handle_sub(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_sub(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let left = get_op_value(inst, OpSide::OpLeft, vm);
     let right = get_op_value(inst, OpSide::OpRight, vm);
     if left.is_null() || right.is_null() {
@@ -455,7 +467,7 @@ unsafe fn handle_sub(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResu
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_mul(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_mul(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let left = get_op_value(inst, OpSide::OpLeft, vm);
     let right = get_op_value(inst, OpSide::OpRight, vm);
     if left.is_null() || right.is_null() {
@@ -475,7 +487,7 @@ unsafe fn handle_mul(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResu
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_div(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_div(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let left = get_op_value(inst, OpSide::OpLeft, vm);
     let right = get_op_value(inst, OpSide::OpRight, vm);
     if left.is_null() || right.is_null() {
@@ -500,7 +512,7 @@ unsafe fn handle_div(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResu
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_mod(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_mod(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let left = get_op_value(inst, OpSide::OpLeft, vm);
     let right = get_op_value(inst, OpSide::OpRight, vm);
     if left.is_null() || right.is_null() {
@@ -518,7 +530,7 @@ unsafe fn handle_mod(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResu
 
 /// HandlePushScene per BoyiaCore.cpp: set mLValSize, mPC, mContext, mResultNum, mLoopSize on mExecStack[mFrameIndex]; mClass is set by HandlePushObj only.
 /// When inst is null (HandlePushScene(kBoyiaNull, vm)), mLValSize=0 and mPC=null.
-pub(crate) unsafe fn handle_push_scene(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+pub(crate) unsafe fn handle_push_scene(inst: Option<&Instruction>, vm: &mut BoyiaVM) -> OpHandleResult {
     let e_state = (*vm).mEState;
     if e_state.is_null() {
         return OpHandleResult::kOpResultEnd;
@@ -532,15 +544,15 @@ pub(crate) unsafe fn handle_push_scene(inst: *const Instruction, vm: *mut BoyiaV
         return OpHandleResult::kOpResultEnd;
     }
     let frame = exec_stack.add(frame_index);
-    (*frame).mLValSize = if inst.is_null() {
+    (*frame).mLValSize = if inst.is_none() {
         0
     } else {
-        (*e_state).mStackFrame.mLValSize - (*(*vm).mCpu).mReg1.mValue.mIntVal as LInt
+        (*e_state).mStackFrame.mLValSize - (*vm).mCpu.mReg1.mValue.mIntVal as LInt
     };
-    (*frame).mPC = if inst.is_null() {
-        ptr::null_mut()
+    (*frame).mPC = if inst.is_none() {
+        kInvalidInstruction
     } else {
-        inst.offset((*inst).mOPLeft.int_value() as isize) as *mut Instruction
+        (*e_state).mStackFrame.mPC + inst.unwrap().mOPLeft.int_value()
     };
     (*frame).mContext = (*e_state).mStackFrame.mContext;
     (*frame).mResultNum = (*e_state).mStackFrame.mResultNum;
@@ -552,13 +564,13 @@ pub(crate) unsafe fn handle_push_scene(inst: *const Instruction, vm: *mut BoyiaV
 /// HandlePopScene per BoyiaCore.cpp: if mFrameIndex > 0, when `inst` is null (ExecPopFunction path) and
 /// callee slot 0 is `BY_ANONYM_FUNC`, clear ptr and `delete_data` the PushArg-cloned `BoyiaFunction` + `mParams`;
 /// then --mFrameIndex and restore mLValSize, mPC, mContext, mLoopSize, AssignStateClass.
-unsafe fn handle_pop_scene(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_pop_scene(inst: Option<&Instruction>, vm: &mut BoyiaVM) -> OpHandleResult {
     let e_state = (*vm).mEState;
     if e_state.is_null() || (*e_state).mFrameIndex <= 0 {
         return OpHandleResult::kOpResultEnd;
     }
-    if inst.is_null() {
-        let callee = get_local_value(0, vm as *mut LVoid) as *mut BoyiaValue;
+    if inst.is_none() {
+        let callee = get_local_value(0, &mut *vm) as *mut BoyiaValue;
         if !callee.is_null()
             && (*callee).mValueType == ValueType::BY_ANONYM_FUNC
             && (*callee).mValue.mObj.mPtr != K_BOYIA_NULL
@@ -588,10 +600,10 @@ unsafe fn handle_pop_scene(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHand
 /// Append copies of current-frame locals `mLocals[start+1 .. mLValSize)` into `fun`'s capture tail
 /// (`mParams[mParamSize + mCaptureCount]`), incrementing `mCaptureCount` only. Slot `start` is the callee pointer.
 unsafe fn capture_current_frame_locals_into_function(
-    vm: *mut BoyiaVM,
+    vm: &mut BoyiaVM,
     fun: *mut BoyiaFunction,
 ) -> OpHandleResult {
-    if vm.is_null() || (*vm).mEState.is_null() {
+    if vm.mEState.is_null() {
         return OpHandleResult::kOpResultEnd;
     }
     if fun.is_null() {
@@ -600,12 +612,12 @@ unsafe fn capture_current_frame_locals_into_function(
     if (*fun).mParams.is_null() {
         return OpHandleResult::kOpResultEnd;
     }
-    let e_state = (*vm).mEState;
-    if (*e_state).mFrameIndex <= 0 || (*vm).mExecStack.is_null() || (*vm).mLocals.is_null() {
+    let e_state = vm.mEState;
+    if (*e_state).mFrameIndex <= 0 || vm.mExecStack.is_null() || vm.mLocals.is_null() {
         return OpHandleResult::kOpResultSuccess;
     }
     let frame_idx = (*e_state).mFrameIndex as usize - 1;
-    let start = (*vm).mExecStack.add(frame_idx).read().mLValSize;
+    let start = vm.mExecStack.add(frame_idx).read().mLValSize;
     if start < 0 || start as usize >= NUM_LOCAL_VARS {
         return OpHandleResult::kOpResultSuccess;
     }
@@ -616,14 +628,14 @@ unsafe fn capture_current_frame_locals_into_function(
     let mut idx = start + 1;
     while idx < frame_end {
         while (*fun).mParamSize + (*fun).mCaptureCount >= crate::core::get_function_count(fun) {
-            if !vector_params_grow_if_full(fun, vm as *mut LVoid) {
+            if !vector_params_grow_if_full(fun, vm) {
                 return OpHandleResult::kOpResultEnd;
             }
         }
         let write_idx = (*fun).mParamSize + (*fun).mCaptureCount;
         value_copy_no_name(
             (*fun).mParams.add(write_idx as usize),
-            (*vm).mLocals.add(idx as usize),
+            vm.mLocals.add(idx as usize),
         );
         (*fun).mCaptureCount += 1;
         idx += 1;
@@ -631,7 +643,7 @@ unsafe fn capture_current_frame_locals_into_function(
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_push_arg(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_push_arg(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let value = get_op_value(inst, OpSide::OpLeft, vm);
     if value.is_null() {
         return OpHandleResult::kOpResultEnd;
@@ -654,14 +666,14 @@ unsafe fn handle_push_arg(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandl
                 return r;
             }
             (*value).mValue.mObj.mPtr = fun as LIntPtr;
-            let rt = get_runtime_from_vm(vm as *mut LVoid);
+            let rt = get_runtime_from_vm(vm);
             if !rt.is_null() {
                 let _ = (*rt).persistent_object(value as *const BoyiaValue);
             }
         }
     }
     eprintln!("[handle_push_arg] value.mNameKey={}", (*value).mNameKey);
-    local_push(value, vm as *mut LVoid);
+    local_push(value, vm);
     OpHandleResult::kOpResultSuccess
 }
 
@@ -679,7 +691,7 @@ pub(crate) unsafe fn assign_state_class(state: *mut ExecState, value: *const Boy
 }
 
 /// HandlePushObj per BoyiaCore.cpp: mExecStack[mFrameIndex].mClass = mStackFrame.mClass; then if OP_VAR and not kBoyiaSuper, AssignStateClass(Reg0) else AssignStateClass(null).
-unsafe fn handle_push_obj(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_push_obj(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let e_state = (*vm).mEState;
     if e_state.is_null() || (*vm).mExecStack.is_null() {
         return OpHandleResult::kOpResultEnd;
@@ -689,7 +701,7 @@ unsafe fn handle_push_obj(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandl
     if (*inst).mOPLeft.mType == OpType::OP_VAR {
         let obj_key = (*inst).mOPLeft.int_value() as LUintPtr;
         if obj_key != BuiltinId::kBoyiaSuper.as_key() {
-            assign_state_class(e_state, &(*(*vm).mCpu).mReg0 as *const BoyiaValue);
+            assign_state_class(e_state, &(*vm).mCpu.mReg0 as *const BoyiaValue);
         }
     } else {
         assign_state_class(e_state, ptr::null());
@@ -699,7 +711,7 @@ unsafe fn handle_push_obj(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandl
 
 /// HandleAssignment(Instruction* inst, BoyiaVM* vm) per BoyiaCore.cpp.
 /// Assign right operand to left; no copy to Reg0 at end (C++ does not).
-unsafe fn handle_assignment(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_assignment(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let left = get_op_value(inst, OpSide::OpLeft, vm);
     if left.is_null() {
         return OpHandleResult::kOpResultEnd;
@@ -743,35 +755,33 @@ unsafe fn handle_assignment(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHan
             value_copy_with_key(left, val);
         }
         OpType::OP_REG0 => {
-            value_copy_no_name(left, &(*(*vm).mCpu).mReg0);
+            value_copy_no_name(left, &(*vm).mCpu.mReg0);
         }
         OpType::OP_REG1 => {
-            value_copy_no_name(left, &(*(*vm).mCpu).mReg1);
+            value_copy_no_name(left, &(*vm).mCpu.mReg1);
         }
         _ => {}
     }
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_jump_to_if_true(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_jump_to_if_true(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let value = get_op_value(inst, OpSide::OpLeft, vm);
     if value.is_null() {
         return OpHandleResult::kOpResultEnd;
     }
     if (*value).mValue.mIntVal == 0 {
-        let offset = (*inst).mOPRight.int_value() as isize;
-        (*(*vm).mEState).mStackFrame.mPC = inst.offset(offset) as *mut Instruction;
+        (*(*vm).mEState).mStackFrame.mPC += (*inst).mOPRight.int_value();
     }
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_once_jmp_true(inst: *mut Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_once_jmp_true(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     if (*inst).mOPLeft.mType != OpType::OP_CONST_NUMBER {
         return OpHandleResult::kOpResultEnd;
     }
     if (*inst).mOPLeft.int_value() == 0 {
-        let offset = (*inst).mOPRight.int_value() as isize;
-        (*(*vm).mEState).mStackFrame.mPC = inst.offset(offset) as *mut Instruction;
+        (*(*vm).mEState).mStackFrame.mPC += (*inst).mOPRight.int_value();
     } else {
         (*inst).mOPLeft.set_int_value(LFalse as LIntPtr);
     }
@@ -780,65 +790,64 @@ unsafe fn handle_once_jmp_true(inst: *mut Instruction, vm: *mut BoyiaVM) -> OpHa
 
 /// HandleIfEnd(Instruction* inst, BoyiaVM* vm) per BoyiaCore.cpp: skip trailing elif/else chain via mOPRight offsets.
 /// Uses `mStackFrame.mPC` (current instruction = this IfEnd), not `inst` fields.
-unsafe fn handle_if_end(_inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
-    if vm.is_null() || (*vm).mEState.is_null() {
+unsafe fn handle_if_end(_inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
+    if vm.mEState.is_null() {
         return OpHandleResult::kOpResultEnd;
     }
     let e_state = (*vm).mEState;
     let mut pc = (*e_state).mStackFrame.mPC;
-    let mut tmp_inst = next_instruction(pc, vm);
-    while !tmp_inst.is_null()
-        && ((*tmp_inst).mOPCode == CmdType::kCmdElif || (*tmp_inst).mOPCode == CmdType::kCmdElse)
-    {
-        let off = (*tmp_inst).mOPRight.int_value() as isize;
-        pc = tmp_inst.offset(off);
-        tmp_inst = next_instruction(pc, vm);
+    let mut tmp_idx = next_pc(pc, vm);
+    while pc_is_valid(tmp_idx) {
+        let Some(tmp_inst) = vm.mVMCode.instruction_at_offset(tmp_idx) else {
+            break;
+        };
+        if tmp_inst.mOPCode == CmdType::kCmdElif || tmp_inst.mOPCode == CmdType::kCmdElse {
+            pc = tmp_idx + tmp_inst.mOPRight.int_value();
+            tmp_idx = next_pc(pc, vm);
+        } else {
+            break;
+        }
     }
-    if !pc.is_null() {
-        (*e_state).mStackFrame.mPC = pc;
-    }
+    (*e_state).mStackFrame.mPC = pc;
     OpHandleResult::kOpResultSuccess
 }
 
 /// HandleJumpTo per BoyiaCore.cpp: if (inst->mOPLeft.mType == OP_CONST_NUMBER)
 /// mPC = inst - inst->mOPLeft.mValue; return kOpResultSuccess.
-unsafe fn handle_jump_to(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_jump_to(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     if (*inst).mOPLeft.mType == OpType::OP_CONST_NUMBER {
-        let offset = (*inst).mOPLeft.int_value() as isize;
-        (*(*vm).mEState).mStackFrame.mPC = inst.offset(-offset) as *mut Instruction;
+        (*(*vm).mEState).mStackFrame.mPC -= (*inst).mOPLeft.int_value();
     }
     OpHandleResult::kOpResultSuccess
 }
 
 /// HandleLoopBegin per BoyiaCore.cpp: push left => loop stack;
 /// mLoopStack[mLoopSize++] = (LIntPtr)(inst + inst->mOPLeft.mValue).
-unsafe fn handle_loop_begin(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_loop_begin(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let e_state = (*vm).mEState;
     let loop_size = (*e_state).mStackFrame.mLoopSize as usize;
-    let target = inst.offset((*inst).mOPLeft.int_value() as isize);
-    (*vm).mLoopStack.add(loop_size).write(target as LIntPtr);
+    let target = (*e_state).mStackFrame.mPC + (*inst).mOPLeft.int_value();
+    (*vm).mLoopStack.add(loop_size).write(target);
     (*e_state).mStackFrame.mLoopSize += 1;
     OpHandleResult::kOpResultSuccess
 }
 
 /// HandleLoopIfTrue per BoyiaCore.cpp: value = &mCpu->mReg0; if !value->mValue.mIntVal then
 /// PC = inst + mOPRight.mValue, mLoopSize--, return; if (inst->mOPLeft.mValue) PC = inst + mOPLeft.mValue; return.
-unsafe fn handle_loop_if_true(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
-    let value = &(*(*vm).mCpu).mReg0;
+unsafe fn handle_loop_if_true(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
+    let value = &(*vm).mCpu.mReg0;
     if value.mValue.mIntVal == 0 {
-        (*(*vm).mEState).mStackFrame.mPC =
-            inst.offset((*inst).mOPRight.int_value() as isize) as *mut Instruction;
+        (*(*vm).mEState).mStackFrame.mPC += (*inst).mOPRight.int_value();
         (*(*vm).mEState).mStackFrame.mLoopSize -= 1;
         return OpHandleResult::kOpResultSuccess;
     }
     if (*inst).mOPLeft.int_value() != 0 {
-        (*(*vm).mEState).mStackFrame.mPC =
-            inst.offset((*inst).mOPLeft.int_value() as isize) as *mut Instruction;
+        (*(*vm).mEState).mStackFrame.mPC += (*inst).mOPLeft.int_value();
     }
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_return(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_return(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let _ = inst;
     let e_state = (*vm).mEState;
     if e_state.is_null() {
@@ -846,7 +855,7 @@ unsafe fn handle_return(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleR
     }
     let ctx = (*e_state).mStackFrame.mContext;
     (*e_state).mStackFrame.mPC = if ctx.is_null() {
-        ptr::null_mut()
+        kInvalidInstruction
     } else {
         (*ctx).mEnd
     };
@@ -854,18 +863,17 @@ unsafe fn handle_return(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleR
 }
 
 /// HandleBreak per BoyiaCore.cpp: mPC = (Instruction*)mLoopStack[--mStackFrame.mLoopSize]; return kOpResultSuccess.
-unsafe fn handle_break(_inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_break(_inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let e_state = (*vm).mEState;
     (*e_state).mStackFrame.mLoopSize -= 1;
     let idx = (*e_state).mStackFrame.mLoopSize as usize;
-    let target = (*vm).mLoopStack.add(idx).read() as *mut Instruction;
-    (*e_state).mStackFrame.mPC = target;
+    (*e_state).mStackFrame.mPC = (*vm).mLoopStack.add(idx).read();
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_call_native(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_call_native(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let idx = (*inst).mOPLeft.int_value() as LInt;
-    let r = crate::core::native_call_by_index(vm, idx);
+    let r = crate::core::native_call_by_index(&mut *vm, idx);
     op_handle_result_from_i32(r)
 }
 
@@ -877,8 +885,8 @@ unsafe fn handle_call_native(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHa
 unsafe fn find_obj_prop(
     lval: *const BoyiaValue,
     rval: LUintPtr,
-    inst: *mut crate::types::Instruction,
-    _vm: *mut BoyiaVM,
+    mut inst: Option<&mut Instruction>,
+    _vm: &mut BoyiaVM,
 ) -> *mut BoyiaValue {
     if lval.is_null() || (*lval).mValueType != ValueType::BY_CLASS {
         return ptr::null_mut();
@@ -891,13 +899,13 @@ unsafe fn find_obj_prop(
     let mut idx: LInt = 0;
     while idx < (*fun).mParamSize {
         if (*fun).mParams.add(idx as usize).read().mNameKey == rval {
-            if !inst.is_null() {
-                let cache = if (*inst).mCache.is_null() {
+            if let Some(ref mut inst) = inst {
+                let cache = if inst.mCache.is_null() {
                     let c = create_inline_cache();
-                    (*inst).mCache = c;
+                    inst.mCache = c;
                     c
                 } else {
-                    (*inst).mCache
+                    inst.mCache
                 };
                 add_prop_inline_cache(cache, klass, idx);
             }
@@ -919,13 +927,13 @@ unsafe fn find_obj_prop(
         while fun_idx < param_size {
             if (*cls_map).mParams.add(fun_idx as usize).read().mNameKey == rval {
                 let result = (*cls_map).mParams.add(fun_idx as usize) as *mut BoyiaValue;
-                if !inst.is_null() {
-                    let cache = if (*inst).mCache.is_null() {
+                if let Some(ref mut inst) = inst {
+                    let cache = if inst.mCache.is_null() {
                         let c = create_inline_cache();
-                        (*inst).mCache = c;
+                        inst.mCache = c;
                         c
                     } else {
-                        (*inst).mCache
+                        inst.mCache
                     };
                     println!("[find_obj_prop] add inline cache");
                     add_fun_inline_cache(cache, klass, result);
@@ -940,7 +948,7 @@ unsafe fn find_obj_prop(
     ptr::null_mut()
 }
 
-unsafe fn handle_relational(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_relational(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let left = get_op_value(inst, OpSide::OpLeft, vm);
     let right = get_op_value(inst, OpSide::OpRight, vm);
     if left.is_null() || right.is_null() {
@@ -966,7 +974,7 @@ unsafe fn handle_relational(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHan
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_logic(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_logic(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let left = get_op_value(inst, OpSide::OpLeft, vm);
     let right = get_op_value(inst, OpSide::OpRight, vm);
     if left.is_null() || right.is_null() {
@@ -987,7 +995,7 @@ unsafe fn handle_logic(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleRe
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_push_params(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_push_params(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let _ = inst;
     let e_state = (*vm).mEState;
     if e_state.is_null() || (*e_state).mFrameIndex <= 0 {
@@ -1019,9 +1027,9 @@ unsafe fn handle_push_params(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHa
 }
 
 /// HandleCallAsyncFunction per BoyiaCore.cpp: create exec state, switch, push scene, copy params, AssignStateClass.
-unsafe fn handle_call_async_function(vm: *mut BoyiaVM) {
+unsafe fn handle_call_async_function(vm: &mut BoyiaVM) {
     println!("call handle_call_async_function0");
-    let current = (*vm).mEState;
+    let current = vm.mEState;
     if current.is_null() || (*current).mFrameIndex <= 0 {
         return;
     }
@@ -1046,7 +1054,7 @@ unsafe fn handle_call_async_function(vm: *mut BoyiaVM) {
     println!("call handle_call_async_function2");
     (*state).mLast = current;
     switch_exec_state(state, vm);
-    let _ = handle_push_scene(ptr::null(), vm);
+    let _ = handle_push_scene(None, vm);
     let func = (*value).mValue.mObj.mPtr as *const BoyiaFunction;
     let param_size = (*func).mParamSize as usize;
 
@@ -1071,11 +1079,11 @@ unsafe fn handle_call_async_function(vm: *mut BoyiaVM) {
     };
 
     println!("call handle_call_async_function3");
-    assign_state_class((*vm).mEState, &val as *const BoyiaValue);
+    assign_state_class(vm.mEState, &val as *const BoyiaValue);
 }
 
 /// HandleCallFunction per BoyiaCore.cpp: localstack first value is function ptr; BY_NAV_FUNC/BY_NAV_PROP => LocalPush + navFun, return; BY_PROP_FUNC/BY_ANONYM_FUNC => AssignStateClass; BY_ASYNC_PROP => HandleCallAsyncFunction; BY_ASYNC => no-op; then set cmds/PC and return kOpResultJumpFun.
-unsafe fn handle_call_function(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_call_function(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     println!("call handle_call_function0");
     let _ = inst;
     let e_state = (*vm).mEState;
@@ -1100,10 +1108,10 @@ unsafe fn handle_call_function(inst: *const Instruction, vm: *mut BoyiaVM) -> Op
     let value_type = (*value).mValueType;
     // 内置类产生的对象，调用其方法
     if value_type == ValueType::BY_NAV_FUNC || value_type == ValueType::BY_NAV_PROP {
-        local_push(&mut (*e_state).mStackFrame.mClass, vm as *mut LVoid);
+        local_push(&mut (*e_state).mStackFrame.mClass, &mut *vm);
         let nav_fun = std::mem::transmute::<_, crate::types::NativePtr>((*func).mFuncBody);
-        (*e_state).mStackFrame.mPC = ptr::null_mut();
-        return nav_fun(vm as *mut LVoid);
+        (*e_state).mStackFrame.mPC = kInvalidInstruction;
+        return nav_fun(&mut *vm);
     }
 
     println!("call handle_call_function4");
@@ -1130,7 +1138,7 @@ unsafe fn handle_call_function(inst: *const Instruction, vm: *mut BoyiaVM) -> Op
     if cmds.is_null() {
         return OpHandleResult::kOpResultEnd;
     }
-    if (*cmds).mBegin.is_null() {
+    if (*cmds).mBegin < 0 {
         return OpHandleResult::kOpResultEnd;
     }
 
@@ -1141,7 +1149,7 @@ unsafe fn handle_call_function(inst: *const Instruction, vm: *mut BoyiaVM) -> Op
 }
 
 /// HandleGetProp: strictly matches BoyiaCore.cpp. GetOpValue(Left); GetInlineCache(inst->mCache, lVal); FindObjProp; ValueCopyWithKey.
-unsafe fn handle_get_prop(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_get_prop(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let lval = get_op_value(inst, OpSide::OpLeft, vm);
     if lval.is_null() {
         return OpHandleResult::kOpResultEnd;
@@ -1149,12 +1157,12 @@ unsafe fn handle_get_prop(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandl
 
     let result = get_inline_cache((*inst).mCache, lval);
     if !result.is_null() {
-        value_copy_with_key(&mut (*(*vm).mCpu).mReg0, result);
+        value_copy_with_key(&mut (*vm).mCpu.mReg0, result);
         return OpHandleResult::kOpResultSuccess;
     }
 
-    let rval = (*inst).mOPRight.int_value() as LUintPtr;
-    let result = find_obj_prop(lval, rval, inst as *mut Instruction, vm);
+    let rval = inst.mOPRight.int_value() as LUintPtr;
+    let result = find_obj_prop(lval, rval, Some(inst), vm);
     if result.is_null() {
         eprintln!(
             "[handle_get_prop] find_obj_prop failed: lval type={}, rval(prop key)={}",
@@ -1162,14 +1170,14 @@ unsafe fn handle_get_prop(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandl
         );
         return OpHandleResult::kOpResultEnd;
     }
-    value_copy_with_key(&mut (*(*vm).mCpu).mReg0, result);
+    value_copy_with_key(&mut (*vm).mCpu.mReg0, result);
     OpHandleResult::kOpResultSuccess
 }
 
 /// HandleAssignVar(Instruction* inst, BoyiaVM* vm) per BoyiaCore.cpp.
 /// Resolve destination: if left->mValueType == BY_VAR then FindVal(left->mNameKey), else value = (BoyiaValue*)left->mNameKey.
 /// ValueCopyNoName(value, result); ValueCopy(Reg0, value); return kOpResultSuccess.
-unsafe fn handle_assign_var(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_assign_var(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let left = get_op_value(inst, OpSide::OpLeft, vm);
     let result = get_op_value(inst, OpSide::OpRight, vm);
     if left.is_null() || result.is_null() {
@@ -1190,11 +1198,11 @@ unsafe fn handle_assign_var(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHan
         return OpHandleResult::kOpResultEnd;
     }
     value_copy_no_name(value, result);
-    value_copy(&mut (*(*vm).mCpu).mReg0, value);
+    value_copy(&mut (*vm).mCpu.mReg0, value);
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_create_class(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_create_class(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     if (*inst).mOPLeft.mType == OpType::OP_NONE {
         assign_state_class((*vm).mEState, ptr::null());
         return OpHandleResult::kOpResultSuccess;
@@ -1210,7 +1218,7 @@ unsafe fn handle_create_class(inst: *const Instruction, vm: *mut BoyiaVM) -> OpH
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_extend(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_extend(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let class_val = find_global((*inst).mOPLeft.int_value() as LUintPtr, vm);
     let extend_val = find_global((*inst).mOPRight.int_value() as LUintPtr, vm);
     if class_val.is_null() || extend_val.is_null() {
@@ -1222,7 +1230,7 @@ unsafe fn handle_extend(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleR
 
 /// HandleFunCreate per BoyiaCore.cpp (strict 1:1).
 /// Branch order: (1) in class and funType != BY_ANONYM_FUNC -> add method; (2) in class and BY_ANONYM_FUNC -> hashKey != 0: SetIntResult(hashKey); else InitFunction + if hashKey==0 patch inst and SetIntResult(mFunSize-1); (3) else CreateFunVal(hashKey, BY_FUNC).
-unsafe fn handle_fun_create(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_fun_create(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let hash_key = (*inst).mOPLeft.int_value() as LUintPtr;
     let fun_type = (*inst).mOPRight.int_value() as u8;
     let e_state = (*vm).mEState;
@@ -1264,15 +1272,14 @@ unsafe fn handle_fun_create(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHan
 
         // funType == BY_ANONYM_FUNC (C++ lines 1729–1741).
         if hash_key != 0 {
-            let _ = set_int_result(hash_key as LInt, vm as *mut LVoid);
+            let _ = set_int_result(hash_key as LInt, &mut *vm);
             return OpHandleResult::kOpResultSuccess;
         }
         init_function((*vm).mFunTable.add((*vm).mFunSize as usize), vm);
         if hash_key == 0 {
-            let inst_mut = inst as *mut Instruction;
-            (*inst_mut).mOPLeft.mType = OpType::OP_CONST_NUMBER;
-            (*inst_mut).mOPLeft.set_int_value(((*vm).mFunSize - 1) as LIntPtr);
-            let _ = set_int_result((*vm).mFunSize - 1, vm as *mut LVoid);
+            inst.mOPLeft.mType = OpType::OP_CONST_NUMBER;
+            inst.mOPLeft.set_int_value(((*vm).mFunSize - 1) as LIntPtr);
+            let _ = set_int_result((*vm).mFunSize - 1, &mut *vm);
             return OpHandleResult::kOpResultSuccess;
         }
     } else {
@@ -1283,19 +1290,18 @@ unsafe fn handle_fun_create(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHan
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_create_executor(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_create_executor(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let layout = Layout::new::<CommandTable>();
     let new_table = alloc(layout) as *mut CommandTable;
     if new_table.is_null() {
         return OpHandleResult::kOpResultEnd;
     }
     if (*inst).mOPLeft.int_value() != -1 {
-        let code = (*(*vm).mVMCode).mCode;
-        (*new_table).mBegin = code.offset((*inst).mOPLeft.int_value() as isize);
-        (*new_table).mEnd = code.offset((*inst).mOPRight.int_value() as isize);
+        (*new_table).mBegin = (*inst).mOPLeft.int_value();
+        (*new_table).mEnd = (*inst).mOPRight.int_value();
     } else {
-        (*new_table).mBegin = ptr::null_mut();
-        (*new_table).mEnd = ptr::null_mut();
+        (*new_table).mBegin = kInvalidInstruction;
+        (*new_table).mEnd = kInvalidInstruction;
     }
     if (*vm).mFunSize > 0 {
         let fun = (*vm).mFunTable.add((*vm).mFunSize as usize - 1);
@@ -1304,7 +1310,7 @@ unsafe fn handle_create_executor(inst: *const Instruction, vm: *mut BoyiaVM) -> 
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_create_param(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_create_param(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let hash_key = (*inst).mOPLeft.int_value() as LUintPtr;
     if (*vm).mFunSize <= 0 {
         return OpHandleResult::kOpResultEnd;
@@ -1320,7 +1326,7 @@ unsafe fn handle_create_param(inst: *const Instruction, vm: *mut BoyiaVM) -> OpH
 }
 
 /// Add property slot to current class (mStackFrame.mClass). Match HandleCreateProp in BoyiaCore.cpp.
-unsafe fn handle_create_prop(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_create_prop(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let func = (*(*vm).mEState).mStackFrame.mClass.mValue.mObj.mPtr as *mut BoyiaFunction;
     let param = (*func).mParams.add((*func).mParamSize as usize);
     (*param).mNameKey = (*inst).mOPLeft.int_value() as LUintPtr;
@@ -1330,16 +1336,16 @@ unsafe fn handle_create_prop(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHa
 }
 
 /// HandleCreateMap per BoyiaCore.cpp: CreatMapObject(vm); value = mOPLeft ? mReg0 : mReg1; set BY_CLASS, mPtr, mSuper = K_BOYIA_NULL.
-unsafe fn handle_create_map(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_create_map(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     // CreatMapObject(vm) = CopyObject(kBoyiaMap, 32, vm) per BoyiaValue.cpp
-    let fun = copy_object(BuiltinId::kBoyiaMap.as_key(), 32, vm as *mut LVoid) as *mut BoyiaFunction;
+    let fun = copy_object(BuiltinId::kBoyiaMap.as_key(), 32, &mut *vm) as *mut BoyiaFunction;
     if fun.is_null() {
         return OpHandleResult::kOpResultEnd;
     }
     let value = if (*inst).mOPLeft.mType == OpType::OP_REG0 {
-        &mut (*(*vm).mCpu).mReg0
+        &mut (*vm).mCpu.mReg0
     } else {
-        &mut (*(*vm).mCpu).mReg1
+        &mut (*vm).mCpu.mReg1
     };
     (*value).mValueType = ValueType::BY_CLASS;
     (*value).mValue.mObj.mPtr = fun as LIntPtr;
@@ -1348,11 +1354,11 @@ unsafe fn handle_create_map(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHan
 }
 
 /// HandleSetMapKey per BoyiaCore.cpp: value = mOPLeft ? mReg0 : mReg1; function = value->mObj.mPtr; param = &function->mParams[function->mParamSize++]; param->mNameKey = mOPRight.mValue.
-unsafe fn handle_set_map_key(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_set_map_key(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let value = if (*inst).mOPLeft.mType == OpType::OP_REG0 {
-        &(*(*vm).mCpu).mReg0
+        &(*vm).mCpu.mReg0
     } else {
-        &(*(*vm).mCpu).mReg1
+        &(*vm).mCpu.mReg1
     };
     let function = (*value).mValue.mObj.mPtr as *mut BoyiaFunction;
     let param = (*function).mParams.add((*function).mParamSize as usize);
@@ -1362,35 +1368,35 @@ unsafe fn handle_set_map_key(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHa
 }
 
 /// HandleSetMapValue per BoyiaCore.cpp: obj = mOPRight ? mReg0 : mReg1; value = mOPLeft ? mReg0 : mReg1; param = function->mParams[mParamSize-1]; ValueCopyNoName(param, value); SetNativeResult(obj, vm).
-unsafe fn handle_set_map_value(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_set_map_value(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let obj = if (*inst).mOPRight.mType == OpType::OP_REG0 {
-        &(*(*vm).mCpu).mReg0
+        &(*vm).mCpu.mReg0
     } else {
-        &(*(*vm).mCpu).mReg1
+        &(*vm).mCpu.mReg1
     };
     let value = if (*inst).mOPLeft.mType == OpType::OP_REG0 {
-        &(*(*vm).mCpu).mReg0
+        &(*vm).mCpu.mReg0
     } else {
-        &(*(*vm).mCpu).mReg1
+        &(*vm).mCpu.mReg1
     };
     let function = (*obj).mValue.mObj.mPtr as *mut BoyiaFunction;
     let param = (*function).mParams.add((*function).mParamSize as usize - 1);
     value_copy_no_name(param, value);
-    set_native_result(obj as *const BoyiaValue as *mut BoyiaValue, vm as *mut LVoid);
+    set_native_result(obj as *const BoyiaValue as *mut BoyiaValue, &mut *vm);
     OpHandleResult::kOpResultSuccess
 }
 
 /// HandleCreateArray per BoyiaCore.cpp: CreateArrayObject(vm); value = mOPLeft ? mReg0 : mReg1; set BY_CLASS, mPtr, mSuper = K_BOYIA_NULL.
-unsafe fn handle_create_array(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_create_array(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     // CreateArrayObject(vm) = CopyObject(kBoyiaArray, 32, vm) per BoyiaValue.cpp
-    let fun = copy_object(BuiltinId::kBoyiaArray.as_key(), 32, vm as *mut LVoid) as *mut BoyiaFunction;
+    let fun = copy_object(BuiltinId::kBoyiaArray.as_key(), 32, &mut *vm) as *mut BoyiaFunction;
     if fun.is_null() {
         return OpHandleResult::kOpResultEnd;
     }
     let value = if (*inst).mOPLeft.mType == OpType::OP_REG0 {
-        &mut (*(*vm).mCpu).mReg0
+        &mut (*vm).mCpu.mReg0
     } else {
-        &mut (*(*vm).mCpu).mReg1
+        &mut (*vm).mCpu.mReg1
     };
     (*value).mValueType = ValueType::BY_CLASS;
     (*value).mValue.mObj.mPtr = fun as LIntPtr;
@@ -1398,16 +1404,16 @@ unsafe fn handle_create_array(inst: *const Instruction, vm: *mut BoyiaVM) -> OpH
     OpHandleResult::kOpResultSuccess
 }
 
-unsafe fn handle_add_array_item(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_add_array_item(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let obj = if (*inst).mOPRight.mType == OpType::OP_REG0 {
-        &(*(*vm).mCpu).mReg0
+        &(*vm).mCpu.mReg0
     } else {
-        &(*(*vm).mCpu).mReg1
+        &(*vm).mCpu.mReg1
     };
     let value = if (*inst).mOPLeft.mType == OpType::OP_REG0 {
-        &(*(*vm).mCpu).mReg0
+        &(*vm).mCpu.mReg0
     } else {
-        &(*(*vm).mCpu).mReg1
+        &(*vm).mCpu.mReg1
     };
     let function = (*obj).mValue.mObj.mPtr as *mut BoyiaFunction;
     if function.is_null() {
@@ -1416,31 +1422,27 @@ unsafe fn handle_add_array_item(inst: *const Instruction, vm: *mut BoyiaVM) -> O
     let idx = (*function).mParamSize as usize;
     value_copy((*function).mParams.add(idx), value);
     (*function).mParamSize += 1;
-    set_native_result(obj as *const BoyiaValue as *mut BoyiaValue, vm as *mut LVoid);
+    set_native_result(obj as *const BoyiaValue as *mut BoyiaValue, &mut *vm);
     OpHandleResult::kOpResultSuccess
 }
 
 /// HandleConstString(Instruction* inst, BoyiaVM* vm) per BoyiaCore.cpp.
 /// str = &mStrTable->mTable[inst->mOPLeft.mValue]; CreateConstString(&mReg0, str->mPtr, str->mLen, vm).
-unsafe fn handle_const_str(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
-    if (*vm).mStrTable.is_null() {
-        return OpHandleResult::kOpResultEnd;
-    }
-    let str_table = &*(*vm).mStrTable;
+unsafe fn handle_const_str(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
+    let str_table = &(*vm).mStrTable;
     let str_idx = (*inst).mOPLeft.int_value() as usize;
-    if str_idx >= str_table.mSize as usize {
+    let Some(s) = str_table.get(str_idx) else {
         return OpHandleResult::kOpResultEnd;
-    }
-    let s = &str_table.mTable[str_idx];
-    let reg0 = &mut (*(*vm).mCpu).mReg0 as *mut BoyiaValue;
-    if create_const_string(reg0, s.mPtr, s.mLen, vm as *mut LVoid) {
+    };
+    let reg0 = &mut (*vm).mCpu.mReg0 as *mut BoyiaValue;
+    if create_const_string(reg0, s.mPtr, s.mLen, &mut *vm) {
         OpHandleResult::kOpResultSuccess
     } else {
         OpHandleResult::kOpResultEnd
     }
 }
 
-unsafe fn handle_await(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_await(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let left = get_op_value(inst, OpSide::OpLeft, vm);
     if left.is_null() {
         return handle_return(inst, vm);
@@ -1450,7 +1452,7 @@ unsafe fn handle_await(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleRe
         return OpHandleResult::kOpResultEnd;
     }
     let class_id = get_boyia_class_id(left);
-    if class_id != micro_task_class_key(vm as *mut LVoid) {
+    if class_id != micro_task_class_key(&mut *vm) {
         return handle_return(inst, vm);
     }
     (*e_state).mWait = LTrue;
@@ -1466,7 +1468,7 @@ unsafe fn handle_await(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleRe
         if !top_task.is_null() {
             (*e_state).mTopTask = top_task;
             (*top_task).mAsyncEs = ptr::null_mut();
-            let task_obj = create_micro_task_object(vm as *mut LVoid);
+            let task_obj = create_micro_task_object(&mut *vm);
             if !task_obj.is_null() {
                 (*task_obj).mParams.add(1).write(BoyiaValue {
                     mNameKey: 0,
@@ -1485,20 +1487,20 @@ unsafe fn handle_await(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleRe
                         },
                     },
                 };
-                set_native_result(&mut result, vm as *mut LVoid);
+                set_native_result(&mut result, &mut *vm);
             }
         }
     }
     let last = (*e_state).mLast;
     if !last.is_null() && (*last).mWait == LFalse {
         switch_exec_state(last, vm);
-        (*(*vm).mEState).mStackFrame.mPC = ptr::null_mut();
+        (*(*vm).mEState).mStackFrame.mPC = kInvalidInstruction;
         return OpHandleResult::kOpResultSuccess;
     }
     OpHandleResult::kOpResultEnd
 }
 
-unsafe fn handle_set_anonym(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_set_anonym(inst: &mut Instruction, vm: &mut BoyiaVM) -> OpHandleResult {
     let left = get_op_value(inst, OpSide::OpLeft, vm);
     if left.is_null() || (*vm).mFunTable.is_null() {
         return OpHandleResult::kOpResultEnd;
@@ -1519,89 +1521,77 @@ unsafe fn handle_set_anonym(inst: *const Instruction, vm: *mut BoyiaVM) -> OpHan
             },
         },
     };
-    set_native_result(&mut result, vm as *mut LVoid);
+    set_native_result(&mut result, &mut *vm);
     OpHandleResult::kOpResultSuccess
 }
 
 /// No-op; kCmdEnd is the enum end sentinel in C++, not dispatched.
-unsafe fn handle_cmd_end(_inst: *const Instruction, _vm: *mut BoyiaVM) -> OpHandleResult {
+unsafe fn handle_cmd_end(_inst: &mut Instruction, _vm: &mut BoyiaVM) -> OpHandleResult {
     OpHandleResult::kOpResultSuccess
 }
 
 // ---------- Main loop ----------
 
 /// Execute instructions until PC is null or handler returns kOpResultEnd. Internal only; use execute_code / execute_global_code.
-pub(crate) unsafe fn exec_instruction(vm: *mut BoyiaVM) {
+pub(crate) unsafe fn exec_instruction(vm: &mut BoyiaVM) {
     eprintln!("[exec_instruction] enter");
-    if vm.is_null() || (*vm).mEState.is_null() {
+    if vm.mEState.is_null() {
         return;
     }
-    let mut e_state = (*vm).mEState;
+    let mut e_state = vm.mEState;
     eprintln!("[exec_instruction] pc={:?}", (*e_state).mStackFrame.mPC);
-    if (*e_state).mStackFrame.mPC.is_null() {
+    if !pc_is_valid((*e_state).mStackFrame.mPC) {
         exec_pop_function(vm);
         return;
     }
     eprintln!("[exec_instruction] dispatching first inst");
-    while !(*e_state).mStackFrame.mPC.is_null() {
+    while pc_is_valid((*e_state).mStackFrame.mPC) {
         let pc = (*e_state).mStackFrame.mPC;
-        let result = dispatch_instruction(pc, vm);
-        e_state = (*vm).mEState;
+        let result = dispatch_instruction_at(pc, vm);
+        e_state = vm.mEState;
         if result == OpHandleResult::kOpResultEnd {
             break;
         }
 
-        if !(*e_state).mStackFrame.mPC.is_null() && result == OpHandleResult::kOpResultJumpFun {
+        if pc_is_valid((*e_state).mStackFrame.mPC) && result == OpHandleResult::kOpResultJumpFun {
             continue;
         }
 
-        if !(*e_state).mStackFrame.mPC.is_null() {
-            (*e_state).mStackFrame.mPC = next_instruction((*e_state).mStackFrame.mPC, vm);
+        if pc_is_valid((*e_state).mStackFrame.mPC) {
+            (*e_state).mStackFrame.mPC = next_pc((*e_state).mStackFrame.mPC, vm);
         }
         exec_pop_function(vm);
-        e_state = (*vm).mEState;
+        e_state = vm.mEState;
     }
 }
 
 /// Execute global code: for each entry, set mContext and run execute_code. Match ExecuteGlobalCode in BoyiaCore.cpp.
-pub unsafe fn execute_global_code(vm: *mut LVoid) {
+pub unsafe fn execute_global_code(vm: &mut BoyiaVM) {
     eprintln!("[execute_global_code] enter");
-    if vm.is_null() {
-        return;
-    }
-    let vm = vm as *mut BoyiaVM;
-    let vmcode = (*vm).mVMCode;
-    let entry_ptr = (*vm).mEntry;
-    if (*vm).mEState.is_null() || entry_ptr.is_null() || vmcode.is_null() || (*vmcode).mCode.is_null() {
+    if vm.mEState.is_null() || vm.mEntry.is_empty() || vm.mVMCode.is_empty() {
         eprintln!("[execute_global_code] early return null");
         return;
     }
-    reset_scene((*vm).mEState);
-    let entry = &*entry_ptr;
-    let code_base = (*vmcode).mCode;
-    let size = entry.mSize as usize;
+    reset_scene(vm.mEState);
+    let size = vm.mEntry.len();
     eprintln!("[execute_global_code] entry size={}", size);
-    let mut cmds = crate::types::CommandTable {
-        mBegin: ptr::null_mut(),
-        mEnd: ptr::null_mut(),
-    };
+    let mut cmds = crate::types::CommandTable::new();
     for i in 0..size {
-        let entry_offset = *entry.mTable.as_ptr().add(i);
-        cmds.mBegin = code_base.offset(entry_offset as isize);
-        cmds.mEnd = ptr::null_mut();
-        (*(*vm).mEState).mStackFrame.mContext = &mut cmds;
-        execute_code(vm as *mut LVoid);
+        let entry_offset = vm.mEntry.get(i).unwrap_or(0);
+        cmds.mBegin = entry_offset as LIntPtr;
+        cmds.mEnd = kInvalidInstruction;
+        (*vm.mEState).mStackFrame.mContext = &mut cmds;
+        execute_code(vm);
     }
 }
 
 /// Execute code for current mStackFrame.mContext (set by caller). Resets scene after.
-pub unsafe fn execute_code(vm: *mut LVoid) {
-    let vm = vm as *mut BoyiaVM;
+pub unsafe fn execute_code(vm: &mut BoyiaVM) {
     eprintln!("[execute_code] enter");
-    if vm.is_null() || (*vm).mEState.is_null() {
+    if vm.mEState.is_null() {
         return;
     }
-    let e_state = (*vm).mEState;
+    let e_state = vm.mEState;
     let ctx = (*e_state).mStackFrame.mContext;
     eprintln!("[execute_code] ctx={:?}", ctx);
     if ctx.is_null() {
@@ -1612,5 +1602,5 @@ pub unsafe fn execute_code(vm: *mut LVoid) {
     (*e_state).mStackFrame.mPC = begin;
     eprintln!("[execute_code] calling exec_instruction");
     exec_instruction(vm);
-    reset_scene((*vm).mEState);
+    reset_scene(vm.mEState);
 }
