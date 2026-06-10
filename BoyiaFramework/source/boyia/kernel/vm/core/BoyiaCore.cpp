@@ -3531,6 +3531,7 @@ static LVoid EvalArray(CompileState* cs) {
     NextToken(cs);
     // 如果是 ] 则语句结束
     if (cs->mToken.mTokenValue == ARRAY_END) {
+        NextToken(cs);
         return;
     }
     
@@ -3548,7 +3549,9 @@ static LVoid EvalArray(CompileState* cs) {
     } while(cs->mToken.mTokenValue == COMMA); // 遇到]结束
     
     // 进入下一个token
-    NextToken(cs);
+    if (cs->mToken.mTokenValue == ARRAY_END) {
+        NextToken(cs);
+    }
 }
 
 // 赋值,=

@@ -144,7 +144,7 @@ class MainViewController extends ViewController {
         params.headers.put("User-Token", "none");
         params.body = "name=test&pwd=test";
 
-        this.fetch("boyia://apps/contacts/json/mock.json", resolve, null)
+        this.fetch("boyia://apps/contacts/json/mock.json", resolve, null);
         //this.fetch("https://127.0.0.1:8443/user/v1/login", resolve, params);
     }
     

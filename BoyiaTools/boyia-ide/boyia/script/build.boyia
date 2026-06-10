@@ -5,12 +5,18 @@ fun require(path) {
 require("src/sdk/Util.boyia");
 require("src/sdk/File.boyia");
 require("src/sdk/Network.boyia");
+require("src/sdk/Array.boyia");
 
 Util.log("platform is " + Util.getOS());
 
 Util.zip("E:\work\project\BoyiaEngine\BoyiaTools\boyia-ide\boyia\script\test", "E:\work\project\BoyiaEngine\BoyiaTools\boyia-ide\boyia\script\test.zip", "123456");
 
 Util.unzip("E:\work\project\BoyiaEngine\BoyiaTools\boyia-ide\boyia\script\test.zip", "E:\work\project\BoyiaEngine\BoyiaTools\boyia-ide\boyia\script\test1", "123456");
+
+var arr = [];
+
+arr.put(101);
+Util.log("arr : " + arr.get(0));
 
 class ProjectBuild {
     prop buildFlag;
