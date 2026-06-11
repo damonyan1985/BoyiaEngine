@@ -1,15 +1,14 @@
-//! CLI-specific builtin classes (File, Https, Zip).
+//! CLI-specific builtin classes (File, Https, Zip, Json, Tensor).
 
-pub mod file;
-pub mod https;
-pub mod json;
-pub mod zip;
+pub mod ai;
+pub mod utility;
 
 use crate::runner::BuiltinRegistrar;
 
 pub const DEFAULT_BUILTINS: &[BuiltinRegistrar] = &[
-    https::builtin_https_class,
-    file::builtin_file_class,
-    zip::builtin_zip_class,
-    json::builtin_json_builtin_class,
+    utility::https::builtin_https_class,
+    utility::file::builtin_file_class,
+    utility::zip::builtin_zip_class,
+    utility::json::builtin_json_class,
+    ai::tensor::builtin_tensor_class,
 ];

@@ -1711,28 +1711,42 @@ static LInt GetIdentifer(CompileState* cs) {
 }
 
 static LInt GetStringValue(CompileState* cs) {
-    // const string parse
+    // Lex string literal; keep source bytes (including backslashes) in the token.
+    // On \", skip the pair so the escaped quote does not terminate the string.
+    // Actual unescape (\", \\, \n, \t, \r) happens in CopyStringFromToken.
     LInt len = 0;
-    if (*cs->mProg == '"') {
-        AddColumn(cs, 1);
-        cs->mToken.mTokenName.mPtr = cs->mProg;
-
-        while (*cs->mProg != '"' && *cs->mProg != '\r') {
-            ++len;
-            AddColumn(cs, 1);
-        }
-
-        if (*cs->mProg == '\r') {
-            SntxErrorBuild(SYNTAX, cs);
-        }
-
-        AddColumn(cs, 1);
-        // +2 for putback just in case
-        cs->mToken.mTokenName.mLen = len + 2;
-        return (cs->mToken.mTokenType = STRING_VALUE);
+    if (*cs->mProg != '"') {
+        return 0;
     }
 
-    return 0;
+    AddColumn(cs, 1);
+    cs->mToken.mTokenName.mPtr = cs->mProg;
+
+    while (*cs->mProg && *cs->mProg != '\r') {
+        if (*cs->mProg == '\\') {
+            ++len;
+            AddColumn(cs, 1);
+            if (*cs->mProg) {
+                ++len;
+                AddColumn(cs, 1);
+            }
+            continue;
+        }
+        if (*cs->mProg == '"') {
+            break;
+        }
+        ++len;
+        AddColumn(cs, 1);
+    }
+
+    if (*cs->mProg != '"') {
+        SntxErrorBuild(SYNTAX, cs);
+    }
+
+    AddColumn(cs, 1);
+    // +2 for putback just in case
+    cs->mToken.mTokenName.mLen = len + 2;
+    return (cs->mToken.mTokenType = STRING_VALUE);
 }
 
 static LBool IsRealValue(CompileState* cs, LInt* dotNum) {
@@ -3236,9 +3250,40 @@ static LVoid EvalGetValue(CompileState* cs, LUintPtr objKey) {
 }
 
 static LVoid CopyStringFromToken(CompileState* cs, BoyiaStr* str) {
-    str->mLen = cs->mToken.mTokenName.mLen - 2;
-    str->mPtr = FAST_NEW_ARRAY(LInt8, str->mLen);
-    LMemcpy(str->mPtr, cs->mToken.mTokenName.mPtr, str->mLen * sizeof(LInt8));
+    LInt rawLen = cs->mToken.mTokenName.mLen - 2;
+    const LInt8* src = cs->mToken.mTokenName.mPtr;
+    str->mPtr = FAST_NEW_ARRAY(LInt8, rawLen > 0 ? rawLen : 1);
+    LInt outIdx = 0;
+    for (LInt i = 0; i < rawLen; ++i) {
+        if (src[i] == '\\' && i + 1 < rawLen) {
+            switch (src[i + 1]) {
+            case '"':
+                str->mPtr[outIdx++] = '"';
+                ++i;
+                continue;
+            case '\\':
+                str->mPtr[outIdx++] = '\\';
+                ++i;
+                continue;
+            case 'n':
+                str->mPtr[outIdx++] = '\n';
+                ++i;
+                continue;
+            case 't':
+                str->mPtr[outIdx++] = '\t';
+                ++i;
+                continue;
+            case 'r':
+                str->mPtr[outIdx++] = '\r';
+                ++i;
+                continue;
+            default:
+                break;
+            }
+        }
+        str->mPtr[outIdx++] = src[i];
+    }
+    str->mLen = outIdx;
 }
 
 static LInt HandleConstString(Instruction* inst, BoyiaVM* vm) {

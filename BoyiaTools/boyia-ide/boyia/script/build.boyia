@@ -18,6 +18,13 @@ var arr = [];
 arr.put(101);
 Util.log("arr : " + arr.get(0));
 
+var str_test = "{ \"name\" : \"bob\", \"pwd\": 123 }";
+Util.log("str_test : " + str_test);
+
+var userInfo = Util.fromJson(str_test);
+
+Util.log("userInfo.name : " + userInfo.name);
+
 class ProjectBuild {
     prop buildFlag;
     fun build() {

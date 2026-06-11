@@ -1,4 +1,5 @@
 require("./util/util.boyia");
+require("./ai.boyia");
 
 class Printer {
     fun say(msg) {
@@ -142,6 +143,8 @@ class PrinterExt extends Printer {
         Util.log("loadAsync payload : " + payload);
         var test = "hello : " + payload;
         Util.log("loadAsync result: " + test);
+
+        this.testString();
 
         return payload;
     }
@@ -302,14 +305,14 @@ class PrinterExt extends Printer {
     prop async jsonAsyncParse(jsonText) {
         Util.newMicrotask(fun(resolve) {
             Util.log("run jsonAsyncParse");
-            JsonBuiltin.async_parse(jsonText, resolve);
+            Json.asyncParse(jsonText, resolve);
         });
     }
 
     prop async jsonAsyncToString(value) {
         Util.newMicrotask(fun(resolve) {
             Util.log("run jsonAsyncToString");
-            JsonBuiltin.async_to_string(value, resolve);
+            Json.asyncToString(value, resolve);
         });
     }
 
@@ -337,22 +340,22 @@ class PrinterExt extends Printer {
         var str = Json.toString(body);
         Util.log("Json String is " + str);
 
-        Util.log("jsonRead test JsonBuiltin.async_parse(text)");
+        Util.log("jsonRead test Json.asyncParse(text)");
         var asyncParseText = (await this.jsonAsyncParse(text));
         if (asyncParseText.get("status") == "ok") {
             var parsed = asyncParseText.get("data");
-            Util.log("async_parse text nickname: " + parsed.nickname.get(0));
-            Util.log("async_parse text height: " + parsed.height);
+            Util.log("asyncParse text nickname: " + parsed.nickname.get(0));
+            Util.log("asyncParse text height: " + parsed.height);
             Util.log("jsonAsyncParse(text) ok");
         } else {
             Util.log("jsonAsyncParse(text): " + asyncParseText.get("message"));
         }
 
-        Util.log("jsonRead test JsonBuiltin.async_to_string(body)");
+        Util.log("jsonRead test Json.asyncToString(body)");
         var asyncToString = (await this.jsonAsyncToString(body));
         if (asyncToString.get("status") == "ok") {
             var asyncStr = asyncToString.get("data");
-            Util.log("JsonBuiltin.async_to_string: " + asyncStr);
+            Util.log("Json.asyncToString: " + asyncStr);
             if (asyncStr == str) {
                 Util.log("jsonAsyncToString ok (matches sync Json.toString)");
             } else {
@@ -363,6 +366,17 @@ class PrinterExt extends Printer {
         }
 
         this.testIsAbsolute();
+
+        TensorTest.testTensor123();
+    }
+
+    prop fun testString() {
+        var strTest = "{ \"name\" : \"bob\", \"pwd\": 123 }";
+        Util.log("strTest : " + strTest);
+
+        var userInfo = Json.parse(strTest);
+
+        Util.log("userInfo.name : " + userInfo.name);
     }
 }
 
@@ -379,7 +393,7 @@ pe.writeFile("hello from File.write");
 pe.zipFile();
 pe.createDirsDemo("script/assets/nested_create_dirs_demo/sub");
 pe.fileCreateDelete();
-//pe.fileExistsDemo();
+pe.fileExistsDemo();
 pe.jsonRead();
 
 printlog(p, arr1.get(0));
