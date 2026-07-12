@@ -106,7 +106,6 @@ LVoid BoyiaRuntime::setGcRuning(LBool isRuning)
     m_isGcRuning = isRuning;
 }
 
-// TODO GC目前还有点问题，暂不执行gc
 LBool BoyiaRuntime::needCollect() const
 {
     // return GetUsedMemory(m_memoryPool) >= kGcMemorySize && !m_isGcRuning;

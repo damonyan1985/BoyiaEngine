@@ -201,8 +201,12 @@ static LVoid DeleteObject(BoyiaRef* ref, LVoid* vm)
         } // 常量字符串不做任何处理
     }
 
-    {
-        VM_DELETE(ref->mAddress, vm);
+    VM_DELETE(ref->mAddress, vm);
+
+    BoyiaValue* params = objBody->mParams;
+    if (params) {
+        VM_DELETE(params, vm);
+        objBody->mParams = kBoyiaNull;
     }
 }
 
