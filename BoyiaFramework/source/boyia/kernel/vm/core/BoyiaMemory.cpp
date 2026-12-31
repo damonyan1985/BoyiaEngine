@@ -180,9 +180,7 @@ LVoid DeleteData(LVoid* data, LVoid* mempool)
     if (pool->mFirstBlock == pHeader) {
         pool->mFirstBlock = pHeader->mNext;
     } else {
-        if (pHeader->mNext) {
-            pHeader->mPrevious->mNext = pHeader->mNext;
-        }
+        pHeader->mPrevious->mNext = pHeader->mNext;
     }
 
     pool->mUsed -= kMemoryHeaderLen + pHeader->mSize;
